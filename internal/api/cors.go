@@ -54,6 +54,7 @@ func (s *Server) RoutesWithCORS(origins []string, maxAge ...int) http.Handler {
 	}
 	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddleware(age, s.Routes()))
 	handler = s.LoggingMiddleware(handler)
+	handler = s.TracingMiddleware(handler)
 	handler = s.RequestIDMiddleware(handler)
 	return handler
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +21,10 @@ import (
 
 type Store struct {
 	pool *pgxpool.Pool
+
+	statsMu     sync.Mutex
+	statsCached Stats
+	statsAt     time.Time
 }
 
 func Connect(ctx context.Context, databaseURL string) (*Store, error) {
@@ -648,6 +653,34 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	).Scan(&st.InstitutionsTotal, &st.InstitutionsLive, &st.GrantsTotal, &st.GrantsActive,
 		&st.TermsReleased, &st.TermsDisputed, &st.TermsRefunded)
 	return st, err
+}
+
+// CachedStats serves Stats from an in-process cache good for ttl, so a burst
+// of dashboard polls shares one aggregate query instead of each re-scanning
+// institutions, grants and terms. A ttl <= 0 always queries. The cache is a
+// single slot shared by every caller: Stats has no per-request parameters, so
+// there is nothing to key on.
+func (s *Store) CachedStats(ctx context.Context, ttl time.Duration) (Stats, error) {
+	if ttl <= 0 {
+		return s.Stats(ctx)
+	}
+	s.statsMu.Lock()
+	if !s.statsAt.IsZero() && time.Since(s.statsAt) < ttl {
+		st := s.statsCached
+		s.statsMu.Unlock()
+		return st, nil
+	}
+	s.statsMu.Unlock()
+
+	st, err := s.Stats(ctx)
+	if err != nil {
+		return st, err
+	}
+	s.statsMu.Lock()
+	s.statsCached = st
+	s.statsAt = time.Now()
+	s.statsMu.Unlock()
+	return st, nil
 }
 
 // InstitutionStats returns per-institution totals joined from grants and

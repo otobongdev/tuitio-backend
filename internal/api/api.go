@@ -21,14 +21,28 @@ import (
 // default 10s poll so one slow RPC round-trip cannot flap readiness.
 const defaultReadyMaxStale = 120 * time.Second
 
+// defaultStatsCacheTTL bounds how often GET /api/stats runs its aggregate
+// query. The frontend polls it on the same cadence as every other dashboard
+// endpoint; without a cache each poll re-scans institutions, grants and terms
+// even though the underlying totals rarely change within a few seconds.
+const defaultStatsCacheTTL = 2 * time.Second
+
 type Server struct {
 	store         *store.Store
 	broker        *activity.Broker
 	readyMaxStale time.Duration
+	statsCacheTTL time.Duration
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale}
+	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, statsCacheTTL: defaultStatsCacheTTL}
+}
+
+// WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
+// before recomputing it. A zero or negative value disables the cache.
+func (s *Server) WithStatsCacheTTL(d time.Duration) *Server {
+	s.statsCacheTTL = d
+	return s
 }
 
 // WithReadinessMaxStale sets how stale the indexer may be and still report
@@ -196,7 +210,7 @@ func (s *Server) institutions(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list institutions", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
 }
 
 func (s *Server) institution(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +258,7 @@ func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list grants", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
 }
 
 // dueTerms serves the settlement queue: the terms releasable as of now (or a
@@ -325,7 +339,7 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list activity", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
 }
 
 // activityStream streams indexed activity as Server-Sent Events. Each event
@@ -385,7 +399,7 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	st, err := s.store.Stats(r.Context())
+	st, err := s.store.CachedStats(r.Context(), s.statsCacheTTL)
 	if err != nil {
 		writeInternal(w, r, "stats", err)
 		return
@@ -418,6 +432,33 @@ func (s *Server) pageParams(w http.ResponseWriter, r *http.Request) (limit int, 
 		return 0, "", false
 	}
 	return limit, r.URL.Query().Get("cursor"), true
+}
+
+// nextPageURL builds the absolute URL a client can follow to fetch the next
+// page, so it does not need to reconstruct the request's other query
+// parameters (sponsor, institution, status, limit, ...) around the opaque
+// cursor itself. It returns "" when there is no next page. The scheme is
+// inferred from the request: https when TLS terminated here, or when a
+// reverse proxy recorded it in X-Forwarded-Proto (Render and most platforms
+// terminate TLS in front of the service).
+func nextPageURL(r *http.Request, nextCursor string) string {
+	if nextCursor == "" {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		scheme = proto
+	}
+	q := r.URL.Query()
+	q.Set("cursor", nextCursor)
+	u := *r.URL
+	u.Scheme = scheme
+	u.Host = r.Host
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func parseID(w http.ResponseWriter, raw string) (int64, bool) {

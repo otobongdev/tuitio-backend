@@ -50,7 +50,11 @@ func main() {
 	}()
 
 	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
-		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second)
+		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
+		store.PoolConfig{
+			MaxConns:            cfg.DBMaxConns,
+			MaxConnLifetimeSecs: cfg.DBMaxConnLifetimeSeconds,
+		})
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
 		os.Exit(1)
@@ -93,6 +97,18 @@ func main() {
 	)
 	ix.SetGapHandler(func(ctx context.Context) { super.Trigger(ctx) })
 	super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+
+	// Reload log level on SIGHUP so production can be made verbose without a
+	// redeploy: `kill -HUP <pid>` or update LOG_LEVEL and signal.
+	go func() {
+		sighup := make(chan os.Signal, 1)
+		signal.Notify(sighup, syscall.SIGHUP)
+		for range sighup {
+			lvl := log.ParseLevel(os.Getenv("LOG_LEVEL"))
+			log.SetLevel(lvl)
+			slog.Default().Info("log level reloaded", "level", lvl.String())
+		}
+	}()
 
 	go ix.Run(ctx)
 
